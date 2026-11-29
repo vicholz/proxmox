@@ -1,1 +1,1 @@
-$(cat /tmp/updated_readme.md)
+PLACEHOLDER_README

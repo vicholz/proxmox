@@ -1,1 +1,1 @@
-$(cat /tmp/updated_setup.sh)
+PLACEHOLDER_SETUP
