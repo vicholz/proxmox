@@ -24,18 +24,18 @@ declare -A NVIDIA_DRIVERS=(
     ["5"]="615.78.08"
 )
 
-# Resolutions: standard and ultrawide at 60 Hz
+# Resolutions with descriptions (standard and ultrawide at 60 Hz)
 declare -A RESOLUTIONS=(
-    ["1"]="1920x1080"          # 1080p
-    ["2"]="2560x1440"          # 2K / 1440p
-    ["3"]="3840x2160"          # 4K
-    ["4"]="7680x4320"          # 8K
-    ["5"]="2560x1080"          # Ultrawide 1080p
-    ["6"]="3440x1440"          # Ultrawide 1440p
-    ["7"]="5120x2160"          # Ultrawide 4K-ish
+    ["1"]="1920x1080 (1080p)"
+    ["2"]="2560x1440 (2K / 1440p)"
+    ["3"]="3840x2160 (4K)"
+    ["4"]="7680x4320 (8K)"
+    ["5"]="2560x1080 (Ultrawide 1080p)"
+    ["6"]="3440x1440 (Ultrawide 1440p / 2K UW)"
+    ["7"]="5120x2160 (Ultrawide 4K)"
 )
 
-# Modelines for common modes (60 Hz)
+# Modelines for common modes (60 Hz) — keyed by base resolution
 declare -A MODELINES=(
     ["1920x1080"]='Modeline "1920x1080_60"  148.50  1920 2008 2052 2200  1080 1084 1089 1125 +hsync +vsync'
     ["2560x1440"]='Modeline "2560x1440_60"  312.25  2560 2752 3024 3488  1440 1443 1448 1493 -hsync +vsync'
@@ -48,6 +48,7 @@ declare -A MODELINES=(
 
 check_root() { [[ $EUID -eq 0 ]] || error "Must run as root on the Proxmox host."; }
 
+# Fixed select_from_list: sets global SELECTED instead of echoing (avoids subshell read issues)
 select_from_list() {
     local -n arr=$1
     local title=$2
@@ -57,9 +58,16 @@ select_from_list() {
         echo "  $key) ${arr[$key]}"
     done
     local choice
-    read -rp "Select (number): " choice
-    [[ -n "${arr[$choice]:-}" ]] || error "Invalid selection."
-    echo "${arr[$choice]}"
+    while true; do
+        read -rp "Select (number): " choice
+        if [[ -n "${arr[$choice]:-}" ]]; then
+            SELECTED="${arr[$choice]}"
+            # Strip description if present for internal use
+            SELECTED="${SELECTED%% (*}"
+            return 0
+        fi
+        warn "Invalid selection. Try again."
+    done
 }
 
 confirm() {
@@ -79,7 +87,6 @@ get_ctid() {
     for ctid in "${configs[@]}"; do
         local hostname desc
         hostname=$(grep -E '^hostname:' "/etc/pve/lxc/${ctid}.conf" 2>/dev/null | awk '{print $2}' || echo "")
-        # Prefer a custom description line if present, else hostname, else just ID
         desc=$(grep -E '^description:' "/etc/pve/lxc/${ctid}.conf" 2>/dev/null | cut -d: -f2- | xargs || echo "")
         if [[ -n "$desc" ]]; then
             echo "  $i) $ctid - $desc"
@@ -92,10 +99,15 @@ get_ctid() {
         ((i++))
     done
     local choice
-    read -rp "Select: " choice
-    CTID="${ct_map[$choice]}"
-    [[ -n "$CTID" ]] || error "Invalid selection."
-    log "Using CT $CTID"
+    while true; do
+        read -rp "Select: " choice
+        if [[ -n "${ct_map[$choice]:-}" ]]; then
+            CTID="${ct_map[$choice]}"
+            log "Using CT $CTID"
+            return 0
+        fi
+        warn "Invalid selection. Try again."
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -103,8 +115,8 @@ get_ctid() {
 # ---------------------------------------------------------------------------
 install_host_drivers() {
     log "=== Install / Update NVIDIA drivers on host ==="
-    local version
-    version=$(select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version:")
+    select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version:"
+    local version="$SELECTED"
     local url="https://us.download.nvidia.com/XFree86/Linux-x86_64/${version}/NVIDIA-Linux-x86_64-${version}.run"
     local dest="/tmp/NVIDIA-Linux-x86_64-${version}.run"
     log "Downloading $url"
@@ -143,8 +155,14 @@ create_new_ct() {
         local j=1
         for t in "${templates[@]}"; do echo "  $j) $t"; ((j++)); done
         local tchoice
-        read -rp "Select template number: " tchoice
-        tmpl="${templates[$((tchoice-1))]}"
+        while true; do
+            read -rp "Select template number: " tchoice
+            if [[ -n "${templates[$((tchoice-1))]:-}" ]]; then
+                tmpl="${templates[$((tchoice-1))]}"
+                break
+            fi
+            warn "Invalid selection. Try again."
+        done
     fi
     read -rp "CT ID (e.g. 100): " CTID
     read -rp "Hostname: " hostname
@@ -171,7 +189,6 @@ apply_passthrough() {
     nvidia-modprobe -c 0 -m 2>/dev/null || true
     modprobe nvidia-drm modeset=1 2>/dev/null || true
     modprobe uinput 2>/dev/null || true
-    # Clear old device entries
     sed -i '/^dev[0-9]*:/d' "/etc/pve/lxc/${CTID}.conf" 2>/dev/null || true
     local idx=0
     for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/uinput; do
@@ -181,7 +198,6 @@ apply_passthrough() {
         fi
     done
     [[ -e /dev/dri/renderD128 ]] && pct set "$CTID" --dev${idx} "/dev/dri/renderD128,mode=0666" && ((idx++))
-    # Sound devices (prefer NVIDIA card 1, fall back to others)
     for dev in /dev/snd/controlC1 /dev/snd/pcmC1D3p /dev/snd/pcmC1D7p /dev/snd/pcmC1D8p /dev/snd/pcmC1D9p \
                /dev/snd/controlC0 /dev/snd/pcmC0D0p /dev/snd/pcmC0D0c /dev/snd/timer; do
         if [[ -e "$dev" ]]; then
@@ -206,10 +222,10 @@ apply_passthrough() {
 
 install_ct_stack() {
     log "=== Install NVIDIA userspace, Xorg dummy, Sunshine, PulseAudio, Steam ==="
-    local version
-    version=$(select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version for CT (should match host):")
-    local res
-    res=$(select_from_list RESOLUTIONS "Select virtual display resolution (only one will be active):")
+    select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version for CT (should match host):"
+    local version="$SELECTED"
+    select_from_list RESOLUTIONS "Select virtual display resolution (only one will be active):"
+    local res="$SELECTED"
     RESOLUTION="$res"
 
     local url="https://us.download.nvidia.com/XFree86/Linux-x86_64/${version}/NVIDIA-Linux-x86_64-${version}.run"
@@ -227,10 +243,8 @@ install_ct_stack() {
         apt-get update -qq || true
         apt-get -f install -y || true
 
-        # NVIDIA userspace (no kernel module)
         /tmp/nvidia-driver.run --no-kernel-module --no-dkms --silent || true
 
-        # steamuser
         if ! id steamuser &>/dev/null; then
             adduser --disabled-password --gecos "" steamuser
             echo "steamuser:steamuser" | chpasswd
@@ -241,7 +255,6 @@ install_ct_stack() {
         chown steamuser:steamuser /run/user/1001
         loginctl enable-linger steamuser 2>/dev/null || true
 
-        # Sunshine
         SUNSHINE_URL=$(curl -sL https://api.github.com/repos/LizardByte/Sunshine/releases/latest | \
             grep -oP "browser_download_url.*ubuntu.*amd64\\.deb" | head -1 | cut -d\" -f4 || true)
         [[ -z "$SUNSHINE_URL" ]] && SUNSHINE_URL="https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-24.04-amd64.deb"
@@ -392,8 +405,8 @@ update_drivers() {
         install_host_drivers
     fi
     if confirm "Update CT userspace drivers?"; then
-        local version
-        version=$(select_from_list NVIDIA_DRIVERS "Select version for CT:")
+        select_from_list NVIDIA_DRIVERS "Select version for CT:"
+        local version="$SELECTED"
         local url="https://us.download.nvidia.com/XFree86/Linux-x86_64/${version}/NVIDIA-Linux-x86_64-${version}.run"
         local dest="/tmp/NVIDIA-Linux-x86_64-${version}.run"
         [[ -f "$dest" ]] || { wget -q --show-progress -O "$dest" "$url"; chmod +x "$dest"; }
@@ -411,20 +424,18 @@ repair() {
     log "=== Repair configs, services, permissions ==="
     apply_passthrough
     pct exec "$CTID" -- bash -c '
-        # Fix ownerships
         chown -R steamuser:steamuser /home/steamuser 2>/dev/null || true
         mkdir -p /var/lib/pulse /var/run/pulse /run/user/1001
         chown -R pulse:pulse /var/lib/pulse /var/run/pulse || true
         chown steamuser:steamuser /run/user/1001 || true
         usermod -aG video,render,input,audio,pulse-access steamuser || true
         chmod 666 /dev/nvidia* /dev/uinput /dev/snd/* 2>/dev/null || true
-        # Restart services
         systemctl restart pulseaudio-system || true
         sleep 2
         pactl load-module module-alsa-sink device=hw:1,0 || true
         systemctl restart sunshine || true
     '
-    log "Repair complete. If inputs still fail, connect Moonlight then run the input node script inside the CT:"
+    log "Repair complete. If inputs still fail, connect Moonlight then run inside the CT:"
     log "  /usr/local/bin/create-input-nodes.sh && killall Xorg; rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &"
 }
 
@@ -433,8 +444,8 @@ repair() {
 # ---------------------------------------------------------------------------
 change_resolution() {
     get_ctid
-    local res
-    res=$(select_from_list RESOLUTIONS "Select new resolution:")
+    select_from_list RESOLUTIONS "Select new resolution:"
+    local res="$SELECTED"
     log "Changing resolution to $res"
     setup_xorg_and_services "$res"
     log "Resolution updated. Restart Moonlight client and match the resolution in Sunshine web UI."
@@ -456,16 +467,19 @@ main_menu() {
         echo " 5) Change virtual display resolution"
         echo " 6) Exit"
         echo ""
-        read -rp "Select option: " opt
-        case "$opt" in
-            1) install_host_drivers ;;
-            2) create_new_ct ;;
-            3) update_drivers ;;
-            4) repair ;;
-            5) change_resolution ;;
-            6) log "Done."; exit 0 ;;
-            *) warn "Invalid option." ;;
-        esac
+        local opt
+        while true; do
+            read -rp "Select option: " opt
+            case "$opt" in
+                1) install_host_drivers; break ;;
+                2) create_new_ct; break ;;
+                3) update_drivers; break ;;
+                4) repair; break ;;
+                5) change_resolution; break ;;
+                6) log "Done."; exit 0 ;;
+                *) warn "Invalid option. Try again." ;;
+            esac
+        done
     done
 }
 
