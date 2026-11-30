@@ -444,9 +444,10 @@ repair() {
         sleep 4
     fi
     # Reinstall key packages and fix ownerships
+    log "Ensuring required packages are installed (no forced reinstall)..."
     pct exec "$CTID" -- bash -c '
         apt-get update -qq || true
-        apt-get install -y --reinstall sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput pulseaudio || true
+        apt-get install -y sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput pulseaudio || true
         chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
         chmod 4755 /usr/bin/sudo 2>/dev/null || true
         chmod 440 /etc/sudoers 2>/dev/null || true
