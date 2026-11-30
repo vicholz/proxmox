@@ -372,16 +372,26 @@ EOF
 
         cat > /usr/local/bin/start-sunshine.sh << 'EOF'
 #!/bin/bash
-set -e
+# Resilient startup for Xorg dummy + Sunshine
 mount -o remount,rw /sys || true
 /lib/systemd/systemd-udevd --daemon || true
 sleep 1
 udevadm trigger --subsystem-match=input || true
 /usr/local/bin/create-input-nodes.sh || true
+
+# Clean any leftover Xorg on :99
+killall Xorg 2>/dev/null || true
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &
+sleep 1
+
+# Start Xorg dummy
+Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch >/tmp/xorg99.log 2>&1 &
 sleep 2
-su - steamuser -c 'export DISPLAY=:99 && export XDG_RUNTIME_DIR=/run/user/1001 && nohup sunshine > /tmp/sunshine.log 2>&1 &' || true
+
+# Start Sunshine as steamuser without full login (avoids "cannot set groups")
+mkdir -p /run/user/1001
+chown steamuser:steamuser /run/user/1001 || true
+su -s /bin/bash steamuser -c 'export DISPLAY=:99; export XDG_RUNTIME_DIR=/run/user/1001; nohup sunshine > /tmp/sunshine.log 2>&1 &' || true
 EOF
         chmod +x /usr/local/bin/start-sunshine.sh
 
@@ -483,7 +493,21 @@ update_drivers() {
 repair() {
     get_ctid
     log "=== Repair configs, services, permissions ==="
+    local was_running=false
+    if pct status "$CTID" 2>/dev/null | grep -q running; then
+        was_running=true
+    fi
     apply_passthrough
+    # Ensure the CT is running after apply_passthrough
+    if ! pct status "$CTID" 2>/dev/null | grep -q running; then
+        log "CT $CTID is not running. Starting it..."
+        if pct start "$CTID"; then
+            log "CT $CTID started successfully."
+        else
+            warn "Failed to start CT $CTID"
+        fi
+        sleep 4
+    fi
     pct exec "$CTID" -- bash -c '
         chown -R steamuser:steamuser /home/steamuser 2>/dev/null || true
         mkdir -p /var/lib/pulse /var/run/pulse /run/user/1001
