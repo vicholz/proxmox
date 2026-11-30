@@ -220,15 +220,21 @@ apply_passthrough() {
     local idx=0
     for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/uinput; do
         if [[ -e "$dev" ]]; then
-            pct set "$CTID" --dev${idx} "${dev},mode=0666"
+            log "Passing through $dev as dev$idx"
+            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev (continuing)"
             ((idx++))
         fi
     done
-    [[ -e /dev/dri/renderD128 ]] && pct set "$CTID" --dev${idx} "/dev/dri/renderD128,mode=0666" && ((idx++))
+    if [[ -e /dev/dri/renderD128 ]]; then
+        log "Passing through /dev/dri/renderD128 as dev$idx"
+        pct set "$CTID" --dev${idx} "/dev/dri/renderD128,mode=0666" || warn "Failed to set renderD128 (continuing)"
+        ((idx++))
+    fi
     for dev in /dev/snd/controlC1 /dev/snd/pcmC1D3p /dev/snd/pcmC1D7p /dev/snd/pcmC1D8p /dev/snd/pcmC1D9p \
                /dev/snd/controlC0 /dev/snd/pcmC0D0p /dev/snd/pcmC0D0c /dev/snd/timer; do
         if [[ -e "$dev" ]]; then
-            pct set "$CTID" --dev${idx} "${dev},mode=0666"
+            log "Passing through $dev as dev$idx"
+            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev (continuing)"
             ((idx++))
         fi
     done
