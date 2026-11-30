@@ -210,7 +210,11 @@ apply_passthrough() {
     # Stop the CT so device changes can be applied cleanly
     if pct status "$CTID" 2>/dev/null | grep -q running; then
         log "Stopping CT $CTID to apply device changes..."
-        pct stop "$CTID"
+        if pct stop "$CTID"; then
+            log "CT $CTID stopped successfully."
+        else
+            warn "pct stop returned non-zero (continuing)"
+        fi
         sleep 2
     fi
     nvidia-modprobe -c 0 -m 2>/dev/null || true
@@ -247,9 +251,14 @@ apply_passthrough() {
     grep -q "lxc.cgroup2.devices.allow: c 10:223" "$conf" || echo "lxc.cgroup2.devices.allow: c 10:223 rwm" >> "$conf"
     grep -q "lxc.cgroup2.devices.allow: c 13:\*" "$conf" || echo "lxc.cgroup2.devices.allow: c 13:* rwm" >> "$conf"
     grep -q "lxc.cgroup2.devices.allow: c 116:\*" "$conf" || echo "lxc.cgroup2.devices.allow: c 116:* rwm" >> "$conf"
-    log "Passthrough applied. Starting CT..."
-    pct start "$CTID"
+    log "Passthrough applied. Starting CT $CTID..."
+    if pct start "$CTID"; then
+        log "CT $CTID started successfully."
+    else
+        warn "pct start returned non-zero (continuing)"
+    fi
     sleep 4
+    log "CT $CTID is ready."
 }
 
 install_ct_stack() {
@@ -392,10 +401,20 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
+        echo "Enabling and restarting sunshine service..."
         systemctl enable sunshine || true
-        systemctl restart sunshine || true
+        if systemctl restart sunshine; then
+            echo "Sunshine service restarted."
+        else
+            echo "Sunshine restart returned non-zero."
+        fi
         sleep 2
-        systemctl is-active --quiet sunshine && echo "Sunshine active" || echo "Sunshine NOT active"
+        if systemctl is-active --quiet sunshine; then
+            echo "Sunshine is active."
+        else
+            echo "Sunshine is NOT active."
+            systemctl status sunshine --no-pager || true
+        fi
     "
 }
 
@@ -425,9 +444,15 @@ ExecStartPost=/bin/sleep 3
 ExecStartPost=/usr/bin/pactl load-module module-alsa-sink device=hw:1,0
 EOF
         systemctl daemon-reload
+        echo "Enabling and starting pulseaudio-system service..."
         systemctl enable --now pulseaudio-system || true
         sleep 2
-        systemctl is-active --quiet pulseaudio-system && echo "PulseAudio active" || echo "PulseAudio NOT active"
+        if systemctl is-active --quiet pulseaudio-system; then
+            echo "PulseAudio is active."
+        else
+            echo "PulseAudio is NOT active."
+            systemctl status pulseaudio-system --no-pager || true
+        fi
     '
 }
 
@@ -466,13 +491,31 @@ repair() {
         chown steamuser:steamuser /run/user/1001 || true
         usermod -aG video,render,input,audio,pulse-access steamuser || true
         chmod 666 /dev/nvidia* /dev/uinput /dev/snd/* 2>/dev/null || true
-        systemctl restart pulseaudio-system || true
+        echo "Restarting pulseaudio-system..."
+        if systemctl restart pulseaudio-system; then
+            echo "pulseaudio-system restarted."
+        else
+            echo "pulseaudio-system restart returned non-zero."
+        fi
         sleep 2
-        systemctl is-active --quiet pulseaudio-system && echo "PulseAudio active" || echo "PulseAudio NOT active"
+        if systemctl is-active --quiet pulseaudio-system; then
+            echo "PulseAudio is active."
+        else
+            echo "PulseAudio is NOT active."
+        fi
         pactl load-module module-alsa-sink device=hw:1,0 || true
-        systemctl restart sunshine || true
+        echo "Restarting sunshine..."
+        if systemctl restart sunshine; then
+            echo "sunshine restarted."
+        else
+            echo "sunshine restart returned non-zero."
+        fi
         sleep 2
-        systemctl is-active --quiet sunshine && echo "Sunshine active" || echo "Sunshine NOT active"
+        if systemctl is-active --quiet sunshine; then
+            echo "Sunshine is active."
+        else
+            echo "Sunshine is NOT active."
+        fi
     '
     log "Repair complete. If inputs still fail, connect Moonlight then run inside the CT:"
     log "  /usr/local/bin/create-input-nodes.sh && killall Xorg; rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &"
