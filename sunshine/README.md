@@ -1,1 +1,1 @@
-$(cat /tmp/README.md)
+PLACEHOLDER

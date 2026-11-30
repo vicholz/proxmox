@@ -1,1 +1,1 @@
-$(cat /tmp/sunshine-setup.sh)
+PLACEHOLDER
