@@ -207,6 +207,12 @@ create_new_ct() {
 
 apply_passthrough() {
     log "=== Apply NVIDIA + input + sound passthrough ==="
+    # Stop the CT so device changes can be applied cleanly
+    if pct status "$CTID" 2>/dev/null | grep -q running; then
+        log "Stopping CT $CTID to apply device changes..."
+        pct stop "$CTID"
+        sleep 2
+    fi
     nvidia-modprobe -c 0 -m 2>/dev/null || true
     modprobe nvidia-drm modeset=1 2>/dev/null || true
     modprobe uinput 2>/dev/null || true
@@ -235,8 +241,7 @@ apply_passthrough() {
     grep -q "lxc.cgroup2.devices.allow: c 10:223" "$conf" || echo "lxc.cgroup2.devices.allow: c 10:223 rwm" >> "$conf"
     grep -q "lxc.cgroup2.devices.allow: c 13:\*" "$conf" || echo "lxc.cgroup2.devices.allow: c 13:* rwm" >> "$conf"
     grep -q "lxc.cgroup2.devices.allow: c 116:\*" "$conf" || echo "lxc.cgroup2.devices.allow: c 116:* rwm" >> "$conf"
-    log "Passthrough applied. Restarting CT..."
-    pct stop "$CTID" 2>/dev/null || true
+    log "Passthrough applied. Starting CT..."
     pct start "$CTID"
     sleep 4
 }
