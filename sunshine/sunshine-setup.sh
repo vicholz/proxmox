@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # Proxmox Sunshine Interactive Setup & Repair Script
-# Handles host drivers, privileged CT creation, NVIDIA/input/audio passthrough,
-# Xorg dummy, Sunshine, PulseAudio, Steam, resolution changes, and repairs.
-# All configs are written to disk (LXC conf, systemd units, Xorg conf, scripts)
-# so they persist across CT reboots. All CT actions use pct exec from the host.
-# Incorporates working fixes: privileged CT, Xorg dummy, input node creation,
-# PulseAudio system mode + NVIDIA sink, proper permissions.
+# Runs entirely on the Proxmox host. Lists CTs with descriptions.
+# All CT actions use pct exec. Configs persist across reboots.
+# Fixes: privileged CT, Xorg dummy on :10, sudo -u, NVIDIA HDMI sink hw:1,3,
+# input node creation, proper Xorg socket cleanup, sudo ownership repair.
 set -euo pipefail
 
 LOG_FILE="/tmp/sunshine-setup-$(date +%Y%m%d-%H%M%S).log"
@@ -15,7 +13,6 @@ warn() { echo -e "${YELLOW}[WARN]${NC} $*" | tee -a "$LOG_FILE"; }
 error() { echo -e "${RED}[ERROR]${NC} $*" | tee -a "$LOG_FILE"; exit 1; }
 prompt() { echo -e "${BLUE}[?]${NC} $*"; }
 
-# Latest known NVIDIA driver versions (update as needed)
 declare -A NVIDIA_DRIVERS=(
     ["1"]="620.70.06"
     ["2"]="595.112.07"
@@ -24,7 +21,6 @@ declare -A NVIDIA_DRIVERS=(
     ["5"]="615.78.08"
 )
 
-# Resolutions with descriptions (standard and ultrawide at 60 Hz)
 declare -A RESOLUTIONS=(
     ["1"]="1920x1080 (1080p)"
     ["2"]="2560x1440 (2K / 1440p)"
@@ -35,7 +31,6 @@ declare -A RESOLUTIONS=(
     ["7"]="5120x2160 (Ultrawide 4K)"
 )
 
-# Modelines for common modes (60 Hz) — keyed by base resolution
 declare -A MODELINES=(
     ["1920x1080"]='Modeline "1920x1080_60"  148.50  1920 2008 2052 2200  1080 1084 1089 1125 +hsync +vsync'
     ["2560x1440"]='Modeline "2560x1440_60"  312.25  2560 2752 3024 3488  1440 1443 1448 1493 -hsync +vsync'
@@ -48,7 +43,6 @@ declare -A MODELINES=(
 
 check_root() { [[ $EUID -eq 0 ]] || error "Must run as root on the Proxmox host."; }
 
-# Fixed select_from_list: sets global SELECTED instead of echoing (avoids subshell read issues)
 select_from_list() {
     local -n arr=$1
     local title=$2
@@ -62,33 +56,11 @@ select_from_list() {
         read -rp "Select (number): " choice
         if [[ -n "${arr[$choice]:-}" ]]; then
             SELECTED="${arr[$choice]}"
-            # Strip description if present for internal use
             SELECTED="${SELECTED%% (*}"
             return 0
         fi
         warn "Invalid selection. Try again."
     done
-}
-
-
-check_service() {
-    local svc="$1"
-    local ctid="${2:-}"
-    if [[ -n "$ctid" ]]; then
-        if pct exec "$ctid" -- systemctl is-active --quiet "$svc"; then
-            log "Service $svc is active in CT $ctid"
-        else
-            warn "Service $svc is NOT active in CT $ctid"
-            pct exec "$ctid" -- systemctl status "$svc" --no-pager || true
-        fi
-    else
-        if systemctl is-active --quiet "$svc"; then
-            log "Service $svc is active"
-        else
-            warn "Service $svc is NOT active"
-            systemctl status "$svc" --no-pager || true
-        fi
-    fi
 }
 
 confirm() {
@@ -131,9 +103,6 @@ get_ctid() {
     done
 }
 
-# ---------------------------------------------------------------------------
-# 1. Host NVIDIA drivers + device prep
-# ---------------------------------------------------------------------------
 install_host_drivers() {
     log "=== Install / Update NVIDIA drivers on host ==="
     select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version:"
@@ -150,7 +119,7 @@ install_host_drivers() {
         update-initramfs -u
     fi
     log "Running installer..."
-    "$dest" --dkms --no-x-check --no-nouveau-check --silent || warn "Installer returned non-zero (check logs)."
+    "$dest" --dkms --no-x-check --no-nouveau-check --silent || warn "Installer returned non-zero."
     nvidia-modprobe -c 0 -m 2>/dev/null || true
     modprobe nvidia-drm modeset=1 2>/dev/null || true
     modprobe uinput 2>/dev/null || true
@@ -162,14 +131,11 @@ install_host_drivers() {
     fi
 }
 
-# ---------------------------------------------------------------------------
-# 2. Create new privileged CT + full stack
-# ---------------------------------------------------------------------------
 create_new_ct() {
     log "=== Create new privileged Ubuntu CT ==="
     mapfile -t templates < <(pveam list local 2>/dev/null | awk 'NR>1 {print $1}' | grep -i ubuntu | head -20)
     if [[ ${#templates[@]} -eq 0 ]]; then
-        warn "No Ubuntu templates found. Download one first (pveam download local ubuntu-...). "
+        warn "No Ubuntu templates found."
         read -rp "Enter full template name: " tmpl
     else
         echo "Available Ubuntu templates:"
@@ -182,7 +148,7 @@ create_new_ct() {
                 tmpl="${templates[$((tchoice-1))]}"
                 break
             fi
-            warn "Invalid selection. Try again."
+            warn "Invalid selection."
         done
     fi
     read -rp "CT ID (e.g. 100): " CTID
@@ -207,7 +173,6 @@ create_new_ct() {
 
 apply_passthrough() {
     log "=== Apply NVIDIA + input + sound passthrough ==="
-    # Stop the CT so device changes can be applied cleanly
     if pct status "$CTID" 2>/dev/null | grep -q running; then
         log "Stopping CT $CTID to apply device changes..."
         if pct stop "$CTID"; then
@@ -221,27 +186,29 @@ apply_passthrough() {
     modprobe nvidia-drm modeset=1 2>/dev/null || true
     modprobe uinput 2>/dev/null || true
     sed -i '/^dev[0-9]*:/d' "/etc/pve/lxc/${CTID}.conf" 2>/dev/null || true
+    set +e
     local idx=0
     for dev in /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset /dev/uinput; do
         if [[ -e "$dev" ]]; then
             log "Passing through $dev as dev$idx"
-            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev (continuing)"
+            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev"
             ((idx++))
         fi
     done
     if [[ -e /dev/dri/renderD128 ]]; then
         log "Passing through /dev/dri/renderD128 as dev$idx"
-        pct set "$CTID" --dev${idx} "/dev/dri/renderD128,mode=0666" || warn "Failed to set renderD128 (continuing)"
+        pct set "$CTID" --dev${idx} "/dev/dri/renderD128,mode=0666" || warn "Failed to set renderD128"
         ((idx++))
     fi
     for dev in /dev/snd/controlC1 /dev/snd/pcmC1D3p /dev/snd/pcmC1D7p /dev/snd/pcmC1D8p /dev/snd/pcmC1D9p \
                /dev/snd/controlC0 /dev/snd/pcmC0D0p /dev/snd/pcmC0D0c /dev/snd/timer; do
         if [[ -e "$dev" ]]; then
             log "Passing through $dev as dev$idx"
-            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev (continuing)"
+            pct set "$CTID" --dev${idx} "${dev},mode=0666" || warn "Failed to set $dev"
             ((idx++))
         fi
     done
+    set -e
     local conf="/etc/pve/lxc/${CTID}.conf"
     grep -q "^unprivileged: 0" "$conf" || echo "unprivileged: 0" >> "$conf"
     grep -q "lxc.mount.auto: sys:rw" "$conf" || echo "lxc.mount.auto: sys:rw" >> "$conf"
@@ -255,7 +222,7 @@ apply_passthrough() {
     if pct start "$CTID"; then
         log "CT $CTID started successfully."
     else
-        warn "pct start returned non-zero (continuing)"
+        warn "pct start returned non-zero"
     fi
     sleep 4
     log "CT $CTID is ready."
@@ -265,7 +232,7 @@ install_ct_stack() {
     log "=== Install NVIDIA userspace, Xorg dummy, Sunshine, PulseAudio, Steam ==="
     select_from_list NVIDIA_DRIVERS "Select NVIDIA driver version for CT (should match host):"
     local version="$SELECTED"
-    select_from_list RESOLUTIONS "Select virtual display resolution (only one will be active):"
+    select_from_list RESOLUTIONS "Select virtual display resolution:"
     local res="$SELECTED"
     RESOLUTION="$res"
 
@@ -277,15 +244,13 @@ install_ct_stack() {
     pct exec "$CTID" -- bash -c '
         set -e
         apt-get update -qq
-        apt-get install -y wget curl xserver-xorg-video-dummy xserver-xorg-input-all xinput dbus-x11 pulseaudio \
+        apt-get install -y wget curl sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput dbus-x11 pulseaudio \
             libegl1:i386 libgbm1:i386 libgl1-mesa-dri:i386 libgl1:i386 steam-installer steam-libs-i386:i386 \
             xdg-desktop-portal xdg-desktop-portal-gtk || true
         dpkg --add-architecture i386 || true
         apt-get update -qq || true
         apt-get -f install -y || true
-
         /tmp/nvidia-driver.run --no-kernel-module --no-dkms --silent || true
-
         if ! id steamuser &>/dev/null; then
             adduser --disabled-password --gecos "" steamuser
             echo "steamuser:steamuser" | chpasswd
@@ -294,8 +259,11 @@ install_ct_stack() {
         chmod 666 /dev/nvidia* /dev/dri/renderD* /dev/uinput /dev/snd/* 2>/dev/null || true
         mkdir -p /run/user/1001
         chown steamuser:steamuser /run/user/1001
+        # Fix sudo ownership (common after privilege conversion)
+        chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
+        chmod 4755 /usr/bin/sudo 2>/dev/null || true
+        chmod 440 /etc/sudoers 2>/dev/null || true
         loginctl enable-linger steamuser 2>/dev/null || true
-
         SUNSHINE_URL=$(curl -sL https://api.github.com/repos/LizardByte/Sunshine/releases/latest | \
             grep -oP "browser_download_url.*ubuntu.*amd64\\.deb" | head -1 | cut -d\" -f4 || true)
         [[ -z "$SUNSHINE_URL" ]] && SUNSHINE_URL="https://github.com/LizardByte/Sunshine/releases/latest/download/sunshine-ubuntu-24.04-amd64.deb"
@@ -310,11 +278,10 @@ address_family = both
 EOF
         chown -R steamuser:steamuser /home/steamuser/.config
     '
-
     setup_xorg_and_services "$RESOLUTION"
     setup_pulseaudio
     log "CT stack installed. Sunshine web UI: https://<ct-ip>:47990"
-    log "Default steamuser password: steamuser (change it)."
+    log "Default steamuser password: steamuser"
 }
 
 setup_xorg_and_services() {
@@ -372,26 +339,24 @@ EOF
 
         cat > /usr/local/bin/start-sunshine.sh << 'EOF'
 #!/bin/bash
-# Resilient startup for Xorg dummy + Sunshine
 mount -o remount,rw /sys || true
 /lib/systemd/systemd-udevd --daemon || true
 sleep 1
 udevadm trigger --subsystem-match=input || true
 /usr/local/bin/create-input-nodes.sh || true
-
-# Clean any leftover Xorg on :99
-killall Xorg 2>/dev/null || true
-rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+pkill -9 -f \"Xorg\" || true
+rm -f /tmp/.X*-lock /tmp/.X11-unix/X* || true
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
 sleep 1
-
-# Start Xorg dummy
-Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch >/tmp/xorg99.log 2>&1 &
+Xorg :10 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch > /tmp/xorg10.log 2>&1 &
 sleep 2
-
-# Start Sunshine as steamuser without full login (avoids "cannot set groups")
 mkdir -p /run/user/1001
 chown steamuser:steamuser /run/user/1001 || true
-su -s /bin/bash steamuser -c 'export DISPLAY=:99; export XDG_RUNTIME_DIR=/run/user/1001; nohup sunshine > /tmp/sunshine.log 2>&1 &' || true
+chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
+chmod 4755 /usr/bin/sudo 2>/dev/null || true
+chmod 440 /etc/sudoers 2>/dev/null || true
+sudo -u steamuser env DISPLAY=:10 XDG_RUNTIME_DIR=/run/user/1001 nohup sunshine > /tmp/sunshine.log 2>&1 &
 EOF
         chmod +x /usr/local/bin/start-sunshine.sh
 
@@ -411,20 +376,10 @@ RestartSec=5
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        echo "Enabling and restarting sunshine service..."
         systemctl enable sunshine || true
-        if systemctl restart sunshine; then
-            echo "Sunshine service restarted."
-        else
-            echo "Sunshine restart returned non-zero."
-        fi
+        systemctl restart sunshine || true
         sleep 2
-        if systemctl is-active --quiet sunshine; then
-            echo "Sunshine is active."
-        else
-            echo "Sunshine is NOT active."
-            systemctl status sunshine --no-pager || true
-        fi
+        systemctl is-active --quiet sunshine && echo \"Sunshine active\" || echo \"Sunshine NOT active\"
     "
 }
 
@@ -451,24 +406,15 @@ EOF
         cat > /etc/systemd/system/pulseaudio-system.service.d/load-sink.conf << EOF
 [Service]
 ExecStartPost=/bin/sleep 3
-ExecStartPost=/usr/bin/pactl load-module module-alsa-sink device=hw:1,0
+ExecStartPost=/usr/bin/pactl load-module module-alsa-sink device=hw:1,3
 EOF
         systemctl daemon-reload
-        echo "Enabling and starting pulseaudio-system service..."
         systemctl enable --now pulseaudio-system || true
         sleep 2
-        if systemctl is-active --quiet pulseaudio-system; then
-            echo "PulseAudio is active."
-        else
-            echo "PulseAudio is NOT active."
-            systemctl status pulseaudio-system --no-pager || true
-        fi
+        systemctl is-active --quiet pulseaudio-system && echo \"PulseAudio active\" || echo \"PulseAudio NOT active\"
     '
 }
 
-# ---------------------------------------------------------------------------
-# 3. Update drivers
-# ---------------------------------------------------------------------------
 update_drivers() {
     get_ctid
     log "=== Update NVIDIA drivers ==="
@@ -487,82 +433,47 @@ update_drivers() {
     fi
 }
 
-# ---------------------------------------------------------------------------
-# 4. Repair
-# ---------------------------------------------------------------------------
 repair() {
     get_ctid
-    log "=== Repair configs, services, permissions ==="
-    local was_running=false
-    if pct status "$CTID" 2>/dev/null | grep -q running; then
-        was_running=true
-    fi
+    log "=== Repair configs, services, permissions, packages ==="
     apply_passthrough
-    # Always ensure the CT is running at the end of repair
-    log "Ensuring CT $CTID is running after repairs..."
-    if pct status "$CTID" 2>/dev/null | grep -q running; then
-        log "CT $CTID is already running."
-    else
+    log "Ensuring CT $CTID is running..."
+    if ! pct status "$CTID" 2>/dev/null | grep -q running; then
         log "Starting CT $CTID..."
-        if pct start "$CTID"; then
-            log "CT $CTID started successfully."
-        else
-            warn "pct start returned non-zero. Check 'pct status $CTID' and 'pct start $CTID' manually."
-        fi
+        pct start "$CTID" || warn "pct start failed"
         sleep 4
     fi
+    # Reinstall key packages and fix ownerships
     pct exec "$CTID" -- bash -c '
+        apt-get update -qq || true
+        apt-get install -y --reinstall sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput pulseaudio || true
+        chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
+        chmod 4755 /usr/bin/sudo 2>/dev/null || true
+        chmod 440 /etc/sudoers 2>/dev/null || true
         chown -R steamuser:steamuser /home/steamuser 2>/dev/null || true
         mkdir -p /var/lib/pulse /var/run/pulse /run/user/1001
         chown -R pulse:pulse /var/lib/pulse /var/run/pulse || true
         chown steamuser:steamuser /run/user/1001 || true
         usermod -aG video,render,input,audio,pulse-access steamuser || true
         chmod 666 /dev/nvidia* /dev/uinput /dev/snd/* 2>/dev/null || true
-        echo "Restarting pulseaudio-system..."
-        if systemctl restart pulseaudio-system; then
-            echo "pulseaudio-system restarted."
-        else
-            echo "pulseaudio-system restart returned non-zero."
-        fi
-        sleep 2
-        if systemctl is-active --quiet pulseaudio-system; then
-            echo "PulseAudio is active."
-        else
-            echo "PulseAudio is NOT active."
-        fi
-        pactl load-module module-alsa-sink device=hw:1,0 || true
-        echo "Restarting sunshine..."
-        if systemctl restart sunshine; then
-            echo "sunshine restarted."
-        else
-            echo "sunshine restart returned non-zero."
-        fi
-        sleep 2
-        if systemctl is-active --quiet sunshine; then
-            echo "Sunshine is active."
-        else
-            echo "Sunshine is NOT active."
-        fi
     '
-    log "Repair complete. If inputs still fail, connect Moonlight then run inside the CT:"
-    log "  /usr/local/bin/create-input-nodes.sh && killall Xorg; rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xorg :99 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &"
+    # Recreate service files
+    setup_xorg_and_services "${RESOLUTION:-2560x1440}"
+    setup_pulseaudio
+    log "Repair complete. Services recreated."
+    log "If inputs fail after Moonlight connect, run inside the CT:"
+    log "  /usr/local/bin/create-input-nodes.sh && pkill -9 -f Xorg; rm -rf /tmp/.X11-unix; mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix; Xorg :10 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &"
 }
 
-# ---------------------------------------------------------------------------
-# 5. Change resolution
-# ---------------------------------------------------------------------------
 change_resolution() {
     get_ctid
     select_from_list RESOLUTIONS "Select new resolution:"
     local res="$SELECTED"
     log "Changing resolution to $res"
     setup_xorg_and_services "$res"
-    log "Resolution updated. Restart Moonlight client and match the resolution in Sunshine web UI."
+    log "Resolution updated. Match it in the Sunshine web UI and Moonlight client."
 }
 
-# ---------------------------------------------------------------------------
-# Main menu
-# ---------------------------------------------------------------------------
 main_menu() {
     while true; do
         echo ""
@@ -572,7 +483,7 @@ main_menu() {
         echo " 1) Install / Update NVIDIA drivers on host"
         echo " 2) Create new privileged CT + full Sunshine stack"
         echo " 3) Update host and/or CT NVIDIA drivers"
-        echo " 4) Repair configs, services, permissions"
+        echo " 4) Repair configs, services, permissions, packages"
         echo " 5) Change virtual display resolution"
         echo " 6) Exit"
         echo ""
@@ -586,7 +497,7 @@ main_menu() {
                 4) repair; break ;;
                 5) change_resolution; break ;;
                 6) log "Done."; exit 0 ;;
-                *) warn "Invalid option. Try again." ;;
+                *) warn "Invalid option." ;;
             esac
         done
     done
