@@ -466,6 +466,67 @@ WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
         systemctl enable sunshine || true
+
+        # Input watcher service
+        cat > /usr/local/bin/input-watcher.sh << 'EOF'
+#!/bin/bash
+DISPLAY_NUM=10
+XORG_CONF=/etc/X11/xorg-dummy.conf
+LOG=/tmp/input-watcher.log
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+create_nodes() {
+    local created=0
+    for sys in /sys/class/input/event*/dev; do
+        [[ -f "$sys" ]] || continue
+        local name major minor
+        name=$(basename "$(dirname "$sys")")
+        IFS=: read -r major minor < "$sys"
+        if [[ ! -e /dev/input/$name ]]; then
+            mknod /dev/input/$name c "$major" "$minor" 2>/dev/null && chmod 666 /dev/input/$name
+            log "Created /dev/input/$name"
+            created=1
+        fi
+    done
+    echo $created
+}
+restart_xorg() {
+    log "Restarting Xorg"
+    pkill -9 -f "Xorg :$DISPLAY_NUM" || true
+    rm -rf /tmp/.X11-unix
+    mkdir -p /tmp/.X11-unix
+    chmod 1777 /tmp/.X11-unix
+    rm -f /tmp/.X${DISPLAY_NUM}-lock
+    sleep 1
+    Xorg :$DISPLAY_NUM -config "$XORG_CONF" -noreset -novtswitch > /tmp/xorg${DISPLAY_NUM}.log 2>&1 &
+    sleep 2
+}
+log "Watcher started"
+while true; do
+    if grep -q libvirtualhid /proc/bus/input/devices 2>/dev/null; then
+        if [[ $(create_nodes) -eq 1 ]]; then
+            restart_xorg
+        fi
+    fi
+    sleep 2
+done
+EOF
+        chmod +x /usr/local/bin/input-watcher.sh
+
+        cat > /etc/systemd/system/input-watcher.service << 'EOF'
+[Unit]
+Description=Sunshine Input Node Watcher
+After=sunshine.service
+
+[Service]
+ExecStart=/usr/local/bin/input-watcher.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable --now input-watcher || true
+
         systemctl restart sunshine || true
         sleep 2
         systemctl is-active --quiet sunshine && echo \"Sunshine active\" || echo \"Sunshine NOT active\"
