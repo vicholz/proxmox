@@ -63,6 +63,93 @@ select_from_list() {
     done
 }
 
+
+# Multi-select with arrow keys + space to toggle. All selected by default.
+# Sets SELECTED_OPTS to space-separated chosen keys. Returns 1 on exit.
+multi_select() {
+    local -n opts=$1
+    local title=$2
+    local -a keys=()
+    local -A chosen
+    for k in $(echo "${!opts[@]}" | tr ' ' '\n' | sort -n); do
+        keys+=("$k")
+        chosen[$k]=1
+    done
+    local count=${#keys[@]}
+    local cursor=0
+    local redraw=1
+
+    # Hide cursor
+    tput civis 2>/dev/null || true
+    trap 'tput cnorm 2>/dev/null || true' EXIT
+
+    while true; do
+        if [[ $redraw -eq 1 ]]; then
+            clear
+            echo -e "${BLUE}[?]${NC} $title (arrow keys to move, space to toggle, Enter to confirm, x to exit)"
+            echo ""
+            for i in "${!keys[@]}"; do
+                local k="${keys[$i]}"
+                local mark="[ ]"
+                [[ -n "${chosen[$k]:-}" ]] && mark="[x]"
+                if [[ $i -eq $cursor ]]; then
+                    echo -e "  ${GREEN}> $k) $mark ${opts[$k]}${NC}"
+                else
+                    echo "    $k) $mark ${opts[$k]}"
+                fi
+            done
+            echo ""
+            echo "  Enter = confirm selection    x = exit without changes"
+            redraw=0
+        fi
+
+        # Read a key
+        IFS= read -rsn1 key
+        if [[ "$key" == $'\x1b' ]]; then
+            read -rsn2 rest
+            key+="$rest"
+        fi
+
+        case "$key" in
+            $'\x1b[A'|$'\x1b[B')  # Up / Down
+                if [[ "$key" == $'\x1b[A' ]]; then
+                    ((cursor--))
+                    [[ $cursor -lt 0 ]] && cursor=$((count-1))
+                else
+                    ((cursor++))
+                    [[ $cursor -ge $count ]] && cursor=0
+                fi
+                redraw=1
+                ;;
+            ' ')  # Space to toggle
+                local k="${keys[$cursor]}"
+                if [[ -n "${chosen[$k]:-}" ]]; then
+                    unset "chosen[$k]"
+                else
+                    chosen[$k]=1
+                fi
+                redraw=1
+                ;;
+            '')  # Enter
+                SELECTED_OPTS=""
+                for k in "${!chosen[@]}"; do
+                    [[ -n "${chosen[$k]:-}" ]] && SELECTED_OPTS+="$k "
+                done
+                tput cnorm 2>/dev/null || true
+                clear
+                return 0
+                ;;
+            'x'|'X')
+                SELECTED_OPTS=""
+                tput cnorm 2>/dev/null || true
+                clear
+                return 1
+                ;;
+        esac
+    done
+}
+
+
 confirm() {
     local ans
     read -rp "$1 [y/N]: " ans
@@ -278,6 +365,8 @@ address_family = both
 EOF
         chown -R steamuser:steamuser /home/steamuser/.config
     '
+    log "Package step finished (exit code ignored)."
+    set -e
     setup_xorg_and_services "$RESOLUTION"
     setup_pulseaudio
     log "CT stack installed. Sunshine web UI: https://<ct-ip>:47990"
@@ -436,35 +525,84 @@ update_drivers() {
 repair() {
     get_ctid
     log "=== Repair configs, services, permissions, packages ==="
-    apply_passthrough
-    log "Ensuring CT $CTID is running..."
-    if ! pct status "$CTID" 2>/dev/null | grep -q running; then
-        log "Starting CT $CTID..."
-        pct start "$CTID" || warn "pct start failed"
-        sleep 4
+    declare -A REPAIR_OPTS=(
+        ["1"]="Re-apply NVIDIA/input/sound device passthrough"
+        ["2"]="Ensure required packages are installed and fix ownerships"
+        ["3"]="Recreate Xorg dummy + Sunshine service files"
+        ["4"]="Recreate PulseAudio system service (NVIDIA HDMI sink)"
+        ["5"]="Start/restart the CT if needed"
+    )
+    if ! multi_select REPAIR_OPTS "Select repair steps"; then
+        log "Repair cancelled."
+        return 0
     fi
-    # Reinstall key packages and fix ownerships
-    log "Ensuring required packages are installed (no forced reinstall)..."
-    pct exec "$CTID" -- bash -c '
-        apt-get update -qq || true
-        apt-get install -y sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput pulseaudio || true
-        chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
-        chmod 4755 /usr/bin/sudo 2>/dev/null || true
-        chmod 440 /etc/sudoers 2>/dev/null || true
-        chown -R steamuser:steamuser /home/steamuser 2>/dev/null || true
-        mkdir -p /var/lib/pulse /var/run/pulse /run/user/1001
-        chown -R pulse:pulse /var/lib/pulse /var/run/pulse || true
-        chown steamuser:steamuser /run/user/1001 || true
-        usermod -aG video,render,input,audio,pulse-access steamuser || true
-        chmod 666 /dev/nvidia* /dev/uinput /dev/snd/* 2>/dev/null || true
-    '
-    # Recreate service files
-    setup_xorg_and_services "${RESOLUTION:-2560x1440}"
-    setup_pulseaudio
-    log "Repair complete. Services recreated."
+    local do_passthrough=false do_packages=false do_xorg=false do_pulse=false do_start=false
+    for opt in $SELECTED_OPTS; do
+        case $opt in
+            1) do_passthrough=true ;;
+            2) do_packages=true ;;
+            3) do_xorg=true ;;
+            4) do_pulse=true ;;
+            5) do_start=true ;;
+        esac
+    done
+
+    if $do_passthrough; then
+        apply_passthrough
+    fi
+
+    if $do_start; then
+        log "Ensuring CT $CTID is running..."
+        if ! pct status "$CTID" 2>/dev/null | grep -q running; then
+            log "Starting CT $CTID..."
+            pct start "$CTID" || warn "pct start failed"
+            sleep 4
+        else
+            log "CT $CTID is already running."
+        fi
+    fi
+
+    if $do_packages; then
+        log "Ensuring required packages are installed..."
+        set +e
+        pct exec "$CTID" -- bash -c '
+            apt-get update -qq || true
+            apt-get install -y sudo xserver-xorg-video-dummy xserver-xorg-input-all xinput pulseaudio || true
+            chown root:root /usr/bin/sudo /etc/sudoers 2>/dev/null || true
+            chmod 4755 /usr/bin/sudo 2>/dev/null || true
+            chmod 440 /etc/sudoers 2>/dev/null || true
+            chown -R steamuser:steamuser /home/steamuser 2>/dev/null || true
+            mkdir -p /var/lib/pulse /var/run/pulse /run/user/1001
+            chown -R pulse:pulse /var/lib/pulse /var/run/pulse || true
+            chown steamuser:steamuser /run/user/1001 || true
+            usermod -aG video,render,input,audio,pulse-access steamuser || true
+            chmod 666 /dev/nvidia* /dev/uinput /dev/snd/* 2>/dev/null || true
+        '
+        set -e
+        log "Package step finished."
+    fi
+
+    if $do_xorg; then
+        log "Recreating Xorg and Sunshine service files..."
+        set +e
+        setup_xorg_and_services "${RESOLUTION:-2560x1440}"
+        set -e
+        log "Xorg/Sunshine service recreation finished."
+    fi
+
+    if $do_pulse; then
+        log "Recreating PulseAudio service..."
+        set +e
+        setup_pulseaudio
+        set -e
+        log "PulseAudio service recreation finished."
+    fi
+
+    log "Repair complete."
     log "If inputs fail after Moonlight connect, run inside the CT:"
     log "  /usr/local/bin/create-input-nodes.sh && pkill -9 -f Xorg; rm -rf /tmp/.X11-unix; mkdir -p /tmp/.X11-unix; chmod 1777 /tmp/.X11-unix; Xorg :10 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch &"
 }
+
 
 change_resolution() {
     get_ctid
@@ -487,6 +625,7 @@ main_menu() {
         echo " 4) Repair configs, services, permissions, packages"
         echo " 5) Change virtual display resolution"
         echo " 6) Exit"
+        echo " x) Exit"
         echo ""
         local opt
         while true; do
@@ -497,7 +636,7 @@ main_menu() {
                 3) update_drivers; break ;;
                 4) repair; break ;;
                 5) change_resolution; break ;;
-                6) log "Done."; exit 0 ;;
+                6|x|X) log "Done."; exit 0 ;;
                 *) warn "Invalid option." ;;
             esac
         done
