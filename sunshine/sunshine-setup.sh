@@ -498,13 +498,16 @@ repair() {
         was_running=true
     fi
     apply_passthrough
-    # Ensure the CT is running after apply_passthrough
-    if ! pct status "$CTID" 2>/dev/null | grep -q running; then
-        log "CT $CTID is not running. Starting it..."
+    # Always ensure the CT is running at the end of repair
+    log "Ensuring CT $CTID is running after repairs..."
+    if pct status "$CTID" 2>/dev/null | grep -q running; then
+        log "CT $CTID is already running."
+    else
+        log "Starting CT $CTID..."
         if pct start "$CTID"; then
             log "CT $CTID started successfully."
         else
-            warn "Failed to start CT $CTID"
+            warn "pct start returned non-zero. Check 'pct status $CTID' and 'pct start $CTID' manually."
         fi
         sleep 4
     fi
