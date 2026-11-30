@@ -674,6 +674,58 @@ change_resolution() {
     log "Resolution updated. Match it in the Sunshine web UI and Moonlight client."
 }
 
+
+setup_steam_remote_play() {
+    get_ctid
+    log "=== Setting up Steam Remote Play (Xorg dummy + Big Picture) ==="
+    # Ensure packages
+    pct exec "$CTID" -- bash -c 'apt-get install -y steam-installer xserver-xorg-video-dummy || true'
+    # Xorg service
+    pct exec "$CTID" -- bash -c '
+        cat > /etc/systemd/system/xorg-dummy.service << EOF
+[Unit]
+Description=Xorg Dummy Display
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/Xorg :10 -config /etc/X11/xorg-dummy.conf -noreset -novtswitch
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable --now xorg-dummy || true
+    '
+    # Steam Big Picture service
+    pct exec "$CTID" -- bash -c '
+        mkdir -p /run/user/1001
+        chown steamuser:steamuser /run/user/1001 || true
+        cat > /etc/systemd/system/steam-bigpicture.service << EOF
+[Unit]
+Description=Steam Big Picture Mode
+After=xorg-dummy.service
+Requires=xorg-dummy.service
+
+[Service]
+User=steamuser
+Environment=DISPLAY=:10
+Environment=XDG_RUNTIME_DIR=/run/user/1001
+ExecStart=/usr/games/steam -bigpicture
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload
+        systemctl enable --now steam-bigpicture || true
+    '
+    log "Steam Remote Play services created."
+    log "Enable Remote Play in Steam settings once it starts."
+    log "Connect from another Steam client on the same network."
+}
+
 main_menu() {
     while true; do
         echo ""
@@ -685,7 +737,8 @@ main_menu() {
         echo " 3) Update host and/or CT NVIDIA drivers"
         echo " 4) Repair configs, services, permissions, packages"
         echo " 5) Change virtual display resolution"
-        echo " 6) Exit"
+        echo " 6) Setup Steam Remote Play (Xorg + Big Picture)"
+        echo " 7) Exit"
         echo " x) Exit"
         echo ""
         local opt
@@ -697,7 +750,8 @@ main_menu() {
                 3) update_drivers; break ;;
                 4) repair; break ;;
                 5) change_resolution; break ;;
-                6|x|X) log "Done."; exit 0 ;;
+                6) setup_steam_remote_play; break ;;
+                7|x|X) log "Done."; exit 0 ;;
                 *) warn "Invalid option." ;;
             esac
         done
